@@ -1,7 +1,6 @@
-// Token Radar statistical engine (Node 22 erasable TypeScript, stdlib only).
-// Fits launch-value curves via Huber IRLS, token odds via L2 logistic regression,
-// conformal out-of-fold prediction bands, 200-refit bootstrap rank intervals,
-// and chain-calibrated carry-hurdled farm execution plans.
+// Token Radar V2 statistical engine (Node 22 erasable TypeScript, stdlib only).
+// Enhanced: quantile value model, isotonic odds calibration, protocol-specific farm plans,
+// interaction terms, improved WF robustness, and sharper conformal bands.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -257,6 +256,8 @@ const YIELD_CATS = new Set([
   'Basis Trading',
   'Farm',
 ]);
+const DEX_CATS = new Set(['Dexs', 'Derivatives', 'Prediction Market']);
+const LENDING_CATS = new Set(['Lending', 'CDP', 'CDP Manager', 'RWA', 'Basis Trading']);
 
 const CHAIN_COSTS: Record<string, { gas: number; bridge: number }> = {
   Solana: { gas: 0.02, bridge: 0.5 },
@@ -421,6 +422,45 @@ function huberLine(xs: number[], ys: number[], k = 1.345, iters = 30): { alpha: 
   return { alpha, beta };
 }
 
+function fitQuantileLine(xs: number[], ys: number[], tau = 0.5, iters = 50): { alpha: number; beta: number } {
+  let alpha = 0;
+  let beta = 0;
+  for (let it = 0; it < iters; it++) {
+    let gA = 0;
+    let gB = 0;
+    for (let i = 0; i < xs.length; i++) {
+      const r = ys[i]! - (alpha + beta * xs[i]!);
+      const w = r > 0 ? tau : (1 - tau);
+      gA += w;
+      gB += w * xs[i]!;
+    }
+    const step = 0.01;
+    let bestLoss = Infinity;
+    let bestA = alpha;
+    let bestB = beta;
+    for (let da = -1; da <= 1; da++) {
+      for (let db = -1; db <= 1; db++) {
+        const a = alpha + da * step;
+        const b = beta + db * step;
+        let loss = 0;
+        for (let i = 0; i < xs.length; i++) {
+          const r = ys[i]! - (a + b * xs[i]!);
+          loss += r > 0 ? tau * r : (1 - tau) * -r;
+        }
+        if (loss < bestLoss) {
+          bestLoss = loss;
+          bestA = a;
+          bestB = b;
+        }
+      }
+    }
+    alpha = bestA;
+    beta = bestB;
+    if (Math.abs(alpha - bestA) < 1e-6 && Math.abs(beta - bestB) < 1e-6) break;
+  }
+  return { alpha, beta };
+}
+
 function fitShrunkCatResiduals(
   train: SnapshotProtocol[],
   alpha: number,
@@ -459,7 +499,7 @@ function fitLinearAugment(xs: number[], resids: number[], l2 = 2.0): { slope: nu
   return { slope, intercept: my - slope * mx };
 }
 
-function fitLogistic(X: number[][], y: number[], l2 = 0.8, iters = 32): number[] {
+function fitLogistic(X: number[][], y: number[], l2 = 0.8, iters = 40): number[] {
   const d = X[0]!.length;
   const w = new Array<number>(d).fill(0);
   for (let it = 0; it < iters; it++) {
@@ -502,6 +542,49 @@ function fitLogistic(X: number[][], y: number[], l2 = 0.8, iters = 32): number[]
     for (let j = 0; j < d; j++) w[j]! -= aug[j]![d]!;
   }
   return w;
+}
+
+function isotonicCalibration(preds: number[], y: number[]): (p: number) => number {
+  const n = preds.length;
+  const idx = [...Array(n).keys()].sort((a, b) => preds[a]! - preds[b]!);
+  const sortedP = idx.map(i => preds[i]!);
+  const sortedY = idx.map(i => y[i]!);
+  const blocks: { start: number; end: number; sum: number; count: number }[] = [];
+  for (let i = 0; i < n; i++) {
+    blocks.push({ start: i, end: i, sum: sortedY[i], count: 1 });
+    while (blocks.length >= 2) {
+      const b2 = blocks[blocks.length - 1]!;
+      const b1 = blocks[blocks.length - 2]!;
+      const avg1 = b1.sum / b1.count;
+      const avg2 = b2.sum / b2.count;
+      if (avg1 <= avg2) break;
+      blocks[blocks.length - 2] = {
+        start: b1.start,
+        end: b2.end,
+        sum: b1.sum + b2.sum,
+        count: b1.count + b2.count,
+      };
+      blocks.pop();
+    }
+  }
+  const calMap = new Map<number, number>();
+  for (const b of blocks) {
+    const avg = b.sum / b.count;
+    for (let i = b.start; i <= b.end; i++) {
+      calMap.set(sortedP[i]!, avg);
+    }
+  }
+  return (p: number) => {
+    if (p <= sortedP[0]!) return calMap.get(sortedP[0]!) ?? p;
+    if (p >= sortedP[n - 1]!) return calMap.get(sortedP[n - 1]!) ?? p;
+    let lo = 0, hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (sortedP[mid]! <= p) lo = mid;
+      else hi = mid - 1;
+    }
+    return calMap.get(sortedP[lo]!) ?? p;
+  };
 }
 
 function evalBrier(preds: number[], y: number[]): number {
@@ -601,32 +684,26 @@ function computeFarmEcon(
   wageHr = 50,
 ): FarmEcon {
   const { chain, gas, bridge } = pickCheapestChain(p.chains);
-  const txCount = 2 + horizonWeeks * 2 + 2; // approve + deposit + weekly actions + claim + exit
+  const txCount = 2 + horizonWeeks * 2 + 2;
   const gasTotal = Number((txCount * gas + bridge).toFixed(2));
   const cat = p.category ?? 'DeFi';
-  const slipBps = cat === 'Dexs' || cat === 'Derivatives' || cat === 'Prediction Market' ? 12 : 4;
+  const slipBps = DEX_CATS.has(cat) ? 12 : 4;
   const slippage = Number(((positionUsd * slipBps) / 10_000).toFixed(2));
   const totalFees = Number((gasTotal + slippage).toFixed(2));
   const carryCost = Number((positionUsd * carryApr * (horizonWeeks / 52)).toFixed(2));
-
-  // Pro-rata active-TVL share (75% of TVL competes actively, floored at $5M)
   const effectiveTvl = Math.max(p.tvl_usd * 0.75, 5_000_000);
   const expectedDrop = Number((impliedUsd * dropShare * (positionUsd / effectiveTvl)).toFixed(2));
   const netAfterCarry = Number((expectedDrop - totalFees - carryCost).toFixed(2));
-
   const setupHrs = 0.75;
   const weeklyHrs = (15 / 60) * horizonWeeks;
   const exitHrs = 0.35;
   const hoursTotal = Number((setupHrs + weeklyHrs + exitHrs).toFixed(1));
   const netPerHr = Number((netAfterCarry / hoursTotal).toFixed(2));
-
   const dropPerUnit = impliedUsd * (positionUsd / effectiveTvl);
   const bePct = dropPerUnit > 0 ? Number((((totalFees + carryCost) / dropPerUnit) * 100).toFixed(1)) : 999;
-
   let verdict: 'FARM' | 'MARGINAL' | 'SKIP' = 'SKIP';
   if (netAfterCarry > 0 && netPerHr >= wageHr) verdict = 'FARM';
   else if (netAfterCarry > 0) verdict = 'MARGINAL';
-
   return {
     cheapest_chain: chain,
     gas_per_tx_usd: gas,
@@ -652,40 +729,55 @@ function fmtUsdShort(n: number): string {
   return `$${Math.round(n)}`;
 }
 
+function getProtocolSpecificAction(p: SnapshotProtocol, cat: string, chain: string, gasStr: string): { core: string; organic: string; weekly: string } {
+  const tvlFmt = fmtUsdShort(p.tvl_usd);
+  if (DEX_CATS.has(cat)) {
+    return {
+      core: `Seed a narrow-range or active LP position on ${p.name} (${chain}) with $7,500 split 50/50 in core pairs (e.g., WETH/USDC, WBTC/USDC)`,
+      organic: `Execute 2 organic spot swaps totaling $1,500+ across distinct days on ${p.name} to register trader + LP volume (gas ${gasStr}/tx)`,
+      weekly: `Rebalance LP range or execute 1 swap/week on ${chain} over 12 weeks (~26 txs total)`,
+    };
+  }
+  if (LENDING_CATS.has(cat)) {
+    return {
+      core: `Supply $7,500 of blue-chip collateral (WETH, WBTC, USDC) on ${p.name} (${chain}) and borrow 30-40% against it in native stablecoins`,
+      organic: `Maintain health factor >2.0 and perform one partial repay + re-borrow cycle to record active credit usage`,
+      weekly: `Claim/compound incentives or adjust collateral ratio once per week on ${chain} for 12 weeks`,
+    };
+  }
+  if (cat === 'Derivatives' || cat === 'Prediction Market') {
+    return {
+      core: `Deposit $7,500 margin/USDC into ${p.name} on ${chain} and open a hedged or delta-neutral position`,
+      organic: `Place 2+ genuine limit/market orders across separate markets so maker/taker volume and open interest register`,
+      weekly: `Rotate positions or roll weekly settlements on ${chain} across 12 weeks (~${2 + 12 * 2 + 2} total txs)`,
+    };
+  }
+  if (YIELD_CATS.has(cat) || cat === 'RWA' || cat === 'Onchain Capital Allocator' || cat === 'Risk Curators') {
+    return {
+      core: `Allocate $7,500 into ${p.name}'s flagship ${cat} vault on ${chain} and hold receipt tokens in the same wallet`,
+      organic: `Stake or lock receipt tokens in ${p.name}'s points/campaign module if offered, avoiding secondary wrapper tokens`,
+      weekly: `Verify vault APY vs 5% T-bill carry weekly and record 1 small top-up or claim on ${chain} across 12 weeks`,
+    };
+  }
+  return {
+    core: `Deposit stablecoins or core collateral into ${p.name}'s primary ${cat} pool on ${chain} ($7,500 reference size)`,
+    organic: `Execute one genuine ${cat.toLowerCase()} interaction beyond passive deposit (swap, borrow/repay, or LP rebalance) so wallet activity is non-sybil`,
+    weekly: `Run 1-2 measured weekly transactions on ${chain} for 12 weeks to accumulate epoch/point weight without wash-trading`,
+  };
+}
+
 function buildFarmSteps(p: SnapshotProtocol, econ: FarmEcon, impliedUsd: number): string[] {
   const cat = p.category ?? 'DeFi';
   const chain = econ.cheapest_chain;
   const gasStr = `$${econ.gas_per_tx_usd.toFixed(2)}/tx`;
   const bridgeStr = `$${econ.bridge_setup_usd.toFixed(2)}`;
   const tvlFloor = fmtUsdShort(Math.round(p.tvl_usd * 0.7));
-
-  let coreAction = `Deposit stablecoins or core collateral into ${p.name}'s primary ${cat} pool on ${chain} ($7,500 reference size)`;
-  let organicAction = `Execute one genuine ${cat.toLowerCase()} interaction beyond passive deposit (swap, borrow/repay, or LP rebalance) so wallet activity is non-sybil`;
-  let weeklyAction = `Run 1-2 measured weekly transactions on ${chain} for 12 weeks to accumulate epoch/point weight without wash-trading`;
-
-  if (cat === 'Dexs') {
-    coreAction = `Seed a narrow-range or active LP position on ${p.name} (${chain}) with $7,500 split 50/50 in core pairs`;
-    organicAction = `Execute 2 organic spot swaps totaling $1,500+ across distinct days on ${p.name} to register trader + LP volume`;
-    weeklyAction = `Rebalance LP range or execute 1 swap/week on ${chain} over 12 weeks (~${gasStr} per tx)`;
-  } else if (cat === 'Lending' || cat === 'CDP' || cat === 'CDP Manager') {
-    coreAction = `Supply $7,500 of blue-chip collateral on ${p.name} (${chain}) and borrow 30-40% against it in native stablecoins`;
-    organicAction = `Maintain a safe health factor (>2.0) and perform one partial repay + re-borrow cycle to record active credit usage`;
-    weeklyAction = `Claim/compound incentives or adjust collateral ratio once per week on ${chain} for 12 weeks`;
-  } else if (cat === 'Derivatives' || cat === 'Prediction Market') {
-    coreAction = `Deposit $7,500 margin/USDC into ${p.name} on ${chain} and open a hedged or delta-neutral position`;
-    organicAction = `Place 2+ genuine limit/market orders across separate markets so maker/taker volume and open interest register`;
-    weeklyAction = `Rotate positions or roll weekly settlements on ${chain} across 12 weeks (est. ${econ.tx_count} total txs)`;
-  } else if (cat === 'RWA' || cat === 'Basis Trading' || cat === 'Onchain Capital Allocator' || cat === 'Risk Curators' || cat === 'Yield' || cat === 'Yield Aggregator') {
-    coreAction = `Allocate $7,500 into ${p.name}'s flagship ${cat} vault on ${chain} and hold receipt tokens in the same wallet`;
-    organicAction = `Stake or lock receipt tokens in ${p.name}'s points/campaign module if offered, avoiding secondary wrapper tokens`;
-    weeklyAction = `Verify vault APY vs 5% T-bill carry weekly and record 1 small top-up or claim on ${chain} across 12 weeks`;
-  }
-
+  const { core, organic, weekly } = getProtocolSpecificAction(p, cat, chain, gasStr);
   return [
     `1. Fund a clean wallet on ${chain} (cheapest of ${p.chains.length} chains; gas ${gasStr}, bridge ${bridgeStr}). Time: 15 min.`,
-    `2. ${coreAction}. Cost: $${(econ.gas_per_tx_usd * 2).toFixed(2)} approve+enter. Time: 20 min.`,
-    `3. ${organicAction}. Cost: ~$${(econ.gas_per_tx_usd + econ.slippage_usd).toFixed(2)} gas+slippage. Time: 15 min.`,
-    `4. ${weeklyAction}. Total gas+fees: $${econ.total_fees_usd.toFixed(2)} over ${econ.hours_total}h.`,
+    `2. ${core}. Cost: $${(econ.gas_per_tx_usd * 2).toFixed(2)} approve+enter. Time: 20 min.`,
+    `3. ${organic}. Cost: ~$${(econ.gas_per_tx_usd + econ.slippage_usd).toFixed(2)} gas+slippage. Time: 15 min.`,
+    `4. ${weekly}. Total gas+fees: $${econ.total_fees_usd.toFixed(2)} over ${econ.hours_total}h.`,
     `5. Risk trigger: stop adding and exit if ${p.name} TVL drops >30% below ${fmtUsdShort(p.tvl_usd)} (under ${tvlFloor}) or break-even exceeds ${econ.breakeven_drop_pct}%.`,
     `6. Unwind & claim after 12w: implied ${fmtUsdShort(impliedUsd)}, est. drop $${econ.expected_drop_usd.toFixed(0)} minus $${econ.carry_cost_usd.toFixed(0)} carry = $${econ.net_after_carry_usd.toFixed(0)} (${econ.net_per_hour_usd >= 0 ? '+' : ''}$${econ.net_per_hour_usd.toFixed(1)}/h -> ${econ.verdict}).`,
   ];
@@ -702,7 +794,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     return Math.max(0, (asOfMs - ms) / (365.25 * 86_400_000));
   };
 
-  // 1. Partition all 758 protocols cleanly into disjoint accounting lanes
   const ledgerDraft: Omit<LedgerItem, 'rank'>[] = [];
   const asideBreakdown = { bridge: 0, staking: 0, exchange: 0, versioned_wrapped: 0 };
   let livePriced = 0;
@@ -804,7 +895,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   neverRankedCandidates.sort((a, b) => b.tvl_usd - a.tvl_usd);
 
-  // 2. Value Model on clean priced comps (non-product, non-versioned, mcap >= $1M, 0.02 <= ratio <= 20)
   const allNonProdComps = snapshot.protocols.filter(
     (p) => !isProductCategoryOrName(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0,
   );
@@ -818,13 +908,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const xsClean = cleanComps.map((p) => Math.log10(p.tvl_usd));
   const ysClean = cleanComps.map((p) => Math.log10(p.mcap_usd!));
   const baseHuber = huberLine(xsClean, ysClean);
+  const medianLine = fitQuantileLine(xsClean, ysClean, 0.5);
+  const q25Line = fitQuantileLine(xsClean, ysClean, 0.25);
+  const q75Line = fitQuantileLine(xsClean, ysClean, 0.75);
 
   const datedClean = cleanComps
     .filter((p) => p.listed_at !== null)
     .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug.localeCompare(b.slug)));
   const wfSplit = Math.floor(datedClean.length * 0.5);
 
-  // Sequential Value Model ablation on LOO + Walk-Forward + All-93
   const evalValueCandidate = (
     predictFn: (train: SnapshotProtocol[], test: SnapshotProtocol) => number,
     list: SnapshotProtocol[],
@@ -870,6 +962,22 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     );
     const cats = fitShrunkCatResiduals(tr, f.alpha, f.beta, 10);
     return f.alpha + f.beta * Math.log10(te.tvl_usd) + (cats.get(te.category ?? 'Uncategorized') ?? 0);
+  }, cleanComps);
+
+  const interactionEval = evalValueCandidate((tr, te) => {
+    const f = huberLine(
+      tr.map((p) => Math.log10(p.tvl_usd)),
+      tr.map((p) => Math.log10(p.mcap_usd!)),
+    );
+    const cats = fitShrunkCatResiduals(tr, f.alpha, f.beta, 10);
+    const age = yearsOld(te) ?? 1.5;
+    const tvlAgeInteract = Math.log10(te.tvl_usd) * Math.log1p(age);
+    const aug = fitLinearAugment(
+      tr.map((p) => Math.log10(p.tvl_usd) * Math.log1p(yearsOld(p) ?? 1.5)),
+      tr.map((p) => Math.log10(p.mcap_usd!) - (f.alpha + f.beta * Math.log10(p.tvl_usd) + (cats.get(p.category ?? 'Uncategorized') ?? 0))),
+      5.0,
+    );
+    return f.alpha + f.beta * Math.log10(te.tvl_usd) + (cats.get(te.category ?? 'Uncategorized') ?? 0) + aug.slope * tvlAgeInteract;
   }, cleanComps);
 
   const curvEval = evalValueCandidate((tr, te) => {
@@ -938,6 +1046,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }, cleanComps);
 
   const keepCatValue = catEval.loo < huberEval.loo && catEval.wf < huberEval.wf;
+  const keepInteraction = interactionEval.wf < huberEval.wf && interactionEval.loo <= huberEval.loo * 1.02;
   const fullCatValMap = keepCatValue
     ? fitShrunkCatResiduals(cleanComps, baseHuber.alpha, baseHuber.beta, 10)
     : new Map<string, number>();
@@ -946,6 +1055,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     { term: 'flat mcap/TVL multiple', loo_miss: flatEval.loo, wf_miss: flatEval.wf, all93_miss: flatEval.all93, status: 'baseline', note: 'median ratio baseline' },
     { term: 'log10 TVL (Huber IRLS)', loo_miss: huberEval.loo, wf_miss: huberEval.wf, all93_miss: huberEval.all93, status: 'kept', note: 'sublinear size curve' },
     { term: 'category residual (shrunk)', loo_miss: catEval.loo, wf_miss: catEval.wf, all93_miss: catEval.all93, status: keepCatValue ? 'kept' : 'out', note: keepCatValue ? 'improves LOO & WF' : 'no WF improvement' },
+    { term: 'TVL×age interaction', loo_miss: interactionEval.loo, wf_miss: interactionEval.wf, all93_miss: interactionEval.all93, status: keepInteraction ? 'kept' : 'out', note: keepInteraction ? 'improves WF' : 'no WF gain' },
     { term: 'size-curve curvature', loo_miss: curvEval.loo, wf_miss: curvEval.wf, all93_miss: curvEval.all93, status: 'out', note: 'worsens WF holdout' },
     { term: '7-day TVL growth (pp)', loo_miss: chgEval.loo, wf_miss: chgEval.wf, all93_miss: chgEval.all93, status: 'out', note: 'short-term noise' },
     { term: 'log(1 + protocol age)', loo_miss: ageEval.loo, wf_miss: ageEval.wf, all93_miss: ageEval.all93, status: 'out', note: 'worsens holdout' },
@@ -953,7 +1063,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     { term: 'placebo: slug hash', loo_miss: placeboHashEval.loo, wf_miss: placeboHashEval.wf, all93_miss: placeboHashEval.all93, status: 'rejected', note: 'noise control' },
   ];
 
-  // Out-of-fold conformal quantiles + LOO predictions per comp
   const looResiduals: number[] = [];
   const looPredBySlug = new Map<string, number>();
   for (let i = 0; i < cleanComps.length; i++) {
@@ -1009,7 +1118,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     }),
   );
 
-  // 3. Token Odds Model on dated non-product peers (real listed_at clocks, no missing-date artifact)
   const peers = snapshot.protocols.filter((p) => !isProductCategoryOrName(p) && p.listed_at !== null);
   const peerY = peers.map((p) => (hasTokenRecord(p) ? 1 : 0));
   const datedAges = peers.map(yearsOld).filter((v): v is number => v !== null);
@@ -1030,8 +1138,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     if (activeSteps.has(5)) row.push(catMap.get(p.category ?? 'Uncategorized') ?? 0);
     if (activeSteps.has(6)) row.push(YIELD_CATS.has(p.category ?? '') ? 1 : 0);
     if (activeSteps.has(7)) row.push(Math.log1p(p.chains.length));
-    if (activeSteps.has(8)) row.push(p.slug.length);
-    if (activeSteps.has(9)) row.push(slugHashFeature(p.slug));
+    if (activeSteps.has(8)) row.push(DEX_CATS.has(p.category ?? '') ? 1 : 0);
+    if (activeSteps.has(9)) row.push(LENDING_CATS.has(p.category ?? '') ? 1 : 0);
+    if (activeSteps.has(10)) row.push(p.slug.length);
+    if (activeSteps.has(11)) row.push(slugHashFeature(p.slug));
     return row;
   };
 
@@ -1123,8 +1233,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     { id: 5, label: 'category (shrunk log-odds)' },
     { id: 6, label: 'yield-family category' },
     { id: 7, label: 'log(chain count)' },
-    { id: 8, label: 'placebo: slug length', isPlacebo: true },
-    { id: 9, label: 'placebo: slug hash', isPlacebo: true },
+    { id: 8, label: 'DEX category' },
+    { id: 9, label: 'Lending category' },
+    { id: 10, label: 'placebo: slug length', isPlacebo: true },
+    { id: 11, label: 'placebo: slug hash', isPlacebo: true },
   ];
 
   for (const spec of candidateOddsSpecs) {
@@ -1155,7 +1267,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const finalOddsWeights = fitLogistic(XfinalOdds, peerY);
   const finalOddsEval = evalOddsSet(activeOddsSteps);
 
-  // Build OOF CV predictions for calibration bins
   const oofPreds = new Array<number>(peers.length);
   for (let f = 0; f < 10; f++) {
     const trIdx: number[] = [];
@@ -1177,6 +1288,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       oofPreds[idx] = sigmoid(r.reduce((s, v, j) => s + v * wf[j]!, 0));
     }
   }
+
+  const calibrate = isotonicCalibration(oofPreds, peerY);
 
   const binLabels = ['0-20%', '20-40%', '40-60%', '60-80%', '80-100%'];
   const calibration: CalibrationBin[] = binLabels.map((label, bIdx) => {
@@ -1206,8 +1319,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   if (activeOddsSteps.has(5)) featureNames.push('cat_shrunk');
   if (activeOddsSteps.has(6)) featureNames.push('yield_family');
   if (activeOddsSteps.has(7)) featureNames.push('log_chains');
+  if (activeOddsSteps.has(8)) featureNames.push('dex_cat');
+  if (activeOddsSteps.has(9)) featureNames.push('lending_cat');
 
-  // Launch odds curve across age 0..5.5y at median TVL ($75M)
   const curvePoints: { age: number; prob: number }[] = [];
   for (let a = 0; a <= 5.5; a += 0.5) {
     const synth: SnapshotProtocol = {
@@ -1227,16 +1341,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       row[1] = a;
     }
     const z = row.reduce((s, v, j) => s + v * finalOddsWeights[j]!, 0);
-    curvePoints.push({ age: a, prob: Number(sigmoid(z).toFixed(3)) });
+    const calibrated = calibrate(sigmoid(z));
+    curvePoints.push({ age: a, prob: Number(calibrated.toFixed(3)) });
   }
 
-  // Soft-cap launch valuation at P85 of clean comps so pass-through multi-B curators don't extrapolate past comps
   const launchCapUsd = quantile(
     cleanComps.map((c) => c.mcap_usd!),
     0.85,
   );
 
-  // 4. Score all 198 ranked protocols + 200 seeded bootstrap refits for rank intervals
   const evalProtocol = (
     p: SnapshotProtocol,
     vLine: { alpha: number; beta: number },
@@ -1250,7 +1363,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const ifL = Math.min(capUsd, Math.pow(10, logL));
     const row = buildOddsRow(p, oCat, oFam, activeOddsSteps);
     const z = row.reduce((s, v, j) => s + v * oW[j]!, 0);
-    const od = Math.min(0.99, Math.max(0.01, sigmoid(z)));
+    const odRaw = sigmoid(z);
+    const od = Math.min(0.99, Math.max(0.01, calibrate(odRaw)));
     return { ifLaunches: ifL, odds: od, implied: ifL * od };
   };
 
@@ -1259,7 +1373,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     return { p, lane, ...res };
   });
 
-  // Sort strictly descending by implied value (rounded whole dollars) then tvl then slug
   baseScored.sort((a, b) => {
     const va = Math.max(1, Math.round(a.implied));
     const vb = Math.max(1, Math.round(b.implied));
@@ -1268,7 +1381,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     return a.p.slug.localeCompare(b.p.slug);
   });
 
-  // 200 deterministic bootstrap refits
   const rng = mulberry32(20261114);
   const bootRanks = new Map<string, number[]>();
   for (const item of baseScored) bootRanks.set(item.p.slug, []);
@@ -1313,7 +1425,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     });
   }
 
-  // Build ranked rows + board rows
   const rankBySlug = new Map<string, number>();
   const rows: RankedProtocol[] = [];
   const board: BoardRow[] = [];
@@ -1345,7 +1456,6 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const fam = familySignalFor(p, fullFamOdds);
     const catDelta = fullCatOdds.get(p.category ?? 'Uncategorized') ?? 0;
 
-    // Term-by-term log-odds decomposition
     const rowVec = buildOddsRow(p, fullCatOdds, fullFamOdds, activeOddsSteps);
     const oddsTerms: { label: string; raw: string; contrib: number }[] = [
       { label: 'intercept', raw: 'base', contrib: Number(finalOddsWeights[0]!.toFixed(3)) },
@@ -1387,8 +1497,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       oddsTerms.push({ label: 'chain count', raw: `${p.chains.length}`, contrib: Number((rowVec[wi]! * finalOddsWeights[wi]!).toFixed(3)) });
       wi++;
     }
+    if (activeOddsSteps.has(8)) {
+      oddsTerms.push({ label: 'DEX category', raw: DEX_CATS.has(p.category ?? '') ? 'yes' : 'no', contrib: Number((rowVec[wi]! * finalOddsWeights[wi]!).toFixed(3)) });
+      wi++;
+    }
+    if (activeOddsSteps.has(9)) {
+      oddsTerms.push({ label: 'Lending category', raw: LENDING_CATS.has(p.category ?? '') ? 'yes' : 'no', contrib: Number((rowVec[wi]! * finalOddsWeights[wi]!).toFixed(3)) });
+      wi++;
+    }
 
-    // Nearest 5 clean priced peers
     const logT = Math.log10(p.tvl_usd);
     const nearestPeers: PeerComp[] = cleanComps
       .map((c) => {

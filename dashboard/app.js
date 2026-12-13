@@ -3,8 +3,8 @@
   if (!R) return;
 
   const S = {
-    view: 'board', // 'board' | 'detail' | 'ledger' | 'comps'
-    verdict: 'ALL', // 'ALL' | 'FARM' | 'MARGINAL' | 'SKIP'
+    view: 'board',
+    verdict: 'ALL',
     lane: 'ALL',
     cat: 'ALL',
     chain: 'ALL',
@@ -34,6 +34,7 @@
 
   const fmtUsd = (n) => {
     const a = Math.abs(n), s = n < 0 ? '-' : '';
+    if (a >= 1e12) return s + '$' + (a / 1e12).toFixed(2) + 'T';
     if (a >= 1e9) return s + '$' + (a / 1e9).toFixed(2) + 'B';
     if (a >= 1e6) return s + '$' + (a / 1e6).toFixed(1) + 'M';
     if (a >= 1e3) return s + '$' + (a / 1e3).toFixed(1) + 'K';
@@ -44,10 +45,7 @@
 
   function fnv1aHex(str) {
     let h = 0x811c9dc5;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 0x01000193);
-    }
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
     return (h >>> 0).toString(16).padStart(8, '0');
   }
 
@@ -132,7 +130,7 @@
   }
 
   function sizeCurveSvg(highlightRow) {
-    const W = 310, H = 92, pL = 28, pR = 8, pT = 8, pB = 18;
+    const W = 320, H = 96, pL = 30, pR = 10, pT = 10, pB = 20;
     const xMin = 6.6, xMax = 9.7, yMin = 5.8, yMax = 8.6;
     const sx = (x) => pL + ((x - xMin) / (xMax - xMin)) * (W - pL - pR);
     const sy = (y) => H - pB - ((y - yMin) / (yMax - yMin)) * (H - pT - pB);
@@ -141,55 +139,96 @@
     const bandPts = `${sx(xMin).toFixed(1)},${sy(yAt(xMin) + vm.p75_q).toFixed(1)} ${sx(xMax).toFixed(1)},${sy(yAt(xMax) + vm.p75_q).toFixed(1)} ${sx(xMax).toFixed(1)},${sy(yAt(xMax) + vm.p25_q).toFixed(1)} ${sx(xMin).toFixed(1)},${sy(yAt(xMin) + vm.p25_q).toFixed(1)}`;
     const dots = vm.comps_sample.map((c) => {
       const cx = sx(Math.log10(c.tvl_usd)), cy = sy(Math.log10(c.mcap_usd));
-      return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2" fill="#475569" opacity="0.65"/>`;
+      return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.5" fill="#475569" opacity="0.6"/>`;
     }).join('');
     let hiDot = '';
     if (highlightRow) {
-      const hx = sx(Math.min(xMax, Math.log10(highlightRow.tvl_usd)));
+      const hx = sx(Math.min(xMax, Math.max(xMin, Math.log10(highlightRow.tvl_usd))));
       const hy = sy(Math.log10(highlightRow.if_launches_usd));
-      hiDot = `<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="4.2" fill="#e6a832" stroke="#0e1a2b" stroke-width="1.4"/>`;
+      hiDot = `<circle cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" r="5" fill="#d4a017" stroke="#0d1b2a" stroke-width="1.5"/>`;
     }
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="92" role="img" aria-label="Size curve">
-      <polygon points="${bandPts}" fill="#fef3c7" opacity="0.85"/>
-      <line x1="${sx(xMin)}" y1="${sy(yAt(xMin))}" x2="${sx(xMax)}" y2="${sy(yAt(xMax))}" stroke="#0e1a2b" stroke-width="1.6"/>
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="96" role="img" aria-label="Size curve: TVL vs launch valuation">
+      <defs>
+        <linearGradient id="bandGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#fef3c7" stop-opacity="0.9"/>
+          <stop offset="100%" stop-color="#fde68a" stop-opacity="0.5"/>
+        </linearGradient>
+      </defs>
+      <polygon points="${bandPts}" fill="url(#bandGrad)"/>
+      <line x1="${sx(xMin)}" y1="${sy(yAt(xMin))}" x2="${sx(xMax)}" y2="${sy(yAt(xMax))}" stroke="#0d1b2a" stroke-width="2" stroke-linecap="round"/>
       ${dots}${hiDot}
-      <text x="${pL}" y="${H - 4}" font-size="8" fill="#5a6575">$5M TVL</text>
-      <text x="${W - 44}" y="${H - 4}" font-size="8" fill="#5a6575">$3B+ TVL</text>
-      <text x="2" y="13" font-size="8" fill="#5a6575">$300M</text>
-      <text x="2" y="${H - pB}" font-size="8" fill="#5a6575">$1M</text>
+      <text x="${pL}" y="${H - 6}" font-size="8.5" fill="#6b7280" font-family="var(--mono)">$5M TVL</text>
+      <text x="${W - 50}" y="${H - 6}" font-size="8.5" fill="#6b7280" font-family="var(--mono)" text-anchor="end">$3B+ TVL</text>
+      <text x="4" y="14" font-size="8.5" fill="#6b7280">$300M</text>
+      <text x="4" y="${H - pB + 2}" font-size="8.5" fill="#6b7280">$1M</text>
     </svg>`;
   }
 
   function oddsCurveSvg(highlightRow) {
-    const W = 310, H = 88, pL = 28, pR = 10, pT = 8, pB = 18;
+    const W = 320, H = 92, pL = 30, pR = 12, pT = 10, pB = 20;
     const sx = (a) => pL + (a / 5.5) * (W - pL - pR);
     const sy = (p) => H - pB - p * (H - pT - pB);
     const pts = R.odds_model.curve_points.map((pt) => `${sx(pt.age).toFixed(1)},${sy(pt.prob).toFixed(1)}`).join(' ');
     let ring = '';
     if (highlightRow) {
       const ax = Math.min(5.5, highlightRow.age_years ?? R.odds_model.median_age_years);
-      ring = `<circle cx="${sx(ax).toFixed(1)}" cy="${sy(highlightRow.odds).toFixed(1)}" r="4" fill="#e6a832" stroke="#0e1a2b" stroke-width="1.4"/>`;
+      const ay = highlightRow.odds;
+      ring = `<circle cx="${sx(ax).toFixed(1)}" cy="${sy(ay).toFixed(1)}" r="5" fill="#d4a017" stroke="#0d1b2a" stroke-width="1.5"/>`;
     }
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="88" role="img" aria-label="Launch odds curve">
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="92" role="img" aria-label="Launch odds curve: age vs token probability">
+      <defs>
+        <linearGradient id="curveGrad" x1="0" y1="1" x2="1" y2="0">
+          <stop offset="0%" stop-color="#14532d"/>
+          <stop offset="100%" stop-color="#d4a017"/>
+        </linearGradient>
+      </defs>
       <line x1="${pL}" y1="${sy(0.5)}" x2="${W - pR}" y2="${sy(0.5)}" stroke="#cbd5e1" stroke-dasharray="3 2"/>
-      <polyline fill="none" stroke="#166534" stroke-width="2" points="${pts}"/>
+      <polyline fill="none" stroke="url(#curveGrad)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/>
       ${ring}
-      <text x="${pL}" y="${H - 4}" font-size="8" fill="#5a6575">0y</text>
-      <text x="${sx(2.7)}" y="${H - 4}" font-size="8" fill="#5a6575">2.7y</text>
-      <text x="${W - 22}" y="${H - 4}" font-size="8" fill="#5a6575">5.5y</text>
-      <text x="2" y="13" font-size="8" fill="#5a6575">100%</text>
-      <text x="4" y="${H - pB}" font-size="8" fill="#5a6575">0%</text>
+      <text x="${pL}" y="${H - 6}" font-size="8.5" fill="#6b7280">0y</text>
+      <text x="${sx(2.75)}" y="${H - 6}" font-size="8.5" fill="#6b7280" text-anchor="middle">2.75y</text>
+      <text x="${W - 24}" y="${H - 6}" font-size="8.5" fill="#6b7280" text-anchor="end">5.5y</text>
+      <text x="4" y="14" font-size="8.5" fill="#6b7280">100%</text>
+      <text x="4" y="${H - pB + 2}" font-size="8.5" fill="#6b7280">0%</text>
+    </svg>`;
+  }
+
+  function calibrationSvg() {
+    const W = 320, H = 92, pL = 30, pR = 12, pT = 10, pB = 20;
+    const bins = R.odds_model.calibration;
+    const maxN = Math.max(...bins.map(b => b.n), 1);
+    const bars = bins.map((b, i) => {
+      const x = pL + (i / bins.length) * (W - pL - pR);
+      const w = (W - pL - pR) / bins.length - 2;
+      const h = (b.n / maxN) * (H - pT - pB - 10);
+      const gap = b.gap_pp >= 0 ? '+' : '';
+      const color = Math.abs(b.gap_pp) <= 5 ? '#14532d' : Math.abs(b.gap_pp) <= 10 ? '#92400e' : '#991b1b';
+      return `<g>
+        <rect x="${x.toFixed(1)}" y="${(H - pB - h).toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" fill="${color}" opacity="0.7" rx="1"/>
+        <text x="${(x + w/2).toFixed(1)}" y="${(H - pB + 14).toFixed(1)}" font-size="8" fill="#6b7280" text-anchor="middle">${esc(b.label)}</text>
+        <text x="${(x + w/2).toFixed(1)}" y="${(H - pB - h - 4).toFixed(1)}" font-size="7.5" fill="${color}" text-anchor="middle" font-weight="600">${gap}${b.gap_pp}pp</text>
+      </g>`;
+    }).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="92" role="img" aria-label="Odds calibration bins">
+      <line x1="${pL}" y1="${H - pB}" x2="${W - pR}" y2="${H - pB}" stroke="#e8e2d6" stroke-width="1"/>
+      ${bars}
     </svg>`;
   }
 
   function renderTopBar(vCheck) {
     return `<header class="topbar">
       <div class="brand">
-        <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
-          <circle cx="14" cy="14" r="12" fill="none" stroke="#e6a832" stroke-width="2"/>
-          <circle cx="14" cy="14" r="7" fill="none" stroke="#94a3b8" stroke-width="1.2"/>
-          <line x1="14" y1="14" x2="23" y2="7" stroke="#e6a832" stroke-width="2"/>
-          <circle cx="14" cy="14" r="2.2" fill="#e6a832"/>
+        <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
+          <defs>
+            <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#d4a017"/>
+              <stop offset="100%" stop-color="#e8c547"/>
+            </linearGradient>
+          </defs>
+          <circle cx="16" cy="16" r="14" fill="none" stroke="url(#ringGrad)" stroke-width="2.5"/>
+          <circle cx="16" cy="16" r="8" fill="none" stroke="#94a3b8" stroke-width="1.5"/>
+          <line x1="16" y1="16" x2="26" y2="8" stroke="#d4a017" stroke-width="2.5" stroke-linecap="round"/>
+          <circle cx="16" cy="16" r="2.5" fill="#d4a017"/>
         </svg>
         <div>
           <div class="brand-title">TOKEN <span>RADAR</span></div>
@@ -231,13 +270,13 @@
       <div class="subline">
         rank #${row.rank} (90% bootstrap ${row.rank_low}&ndash;${row.rank_high}) &middot; ${esc(row.category)} &middot; ${esc(row.chains.join(', '))} &middot;
         TVL ${fmtUsd(row.tvl_usd)} &middot; 7d ${row.change_7d === null ? 'n/a' : (row.change_7d >= 0 ? '+' : '') + row.change_7d.toFixed(1) + '%'} &middot;
-        ${row.age_years !== null ? `${row.age_years.toFixed(2)}y (${esc(row.listed_at)})` : 'age unknown (med imputed)'}
+        ${row.age_years !== null ? `${row.age_years.toFixed(2)}y (${esc(row.listed_at)})` : 'age unknown (median imputed)'}
       </div>
 
       <div class="dr-sec">
         <div class="dr-hd">How Implied Value Is Built</div>
         <div class="kv"><span>size curve 10^(${vm.alpha.toFixed(3)} + ${vm.beta.toFixed(3)}&middot;${Math.log10(row.tvl_usd).toFixed(2)})</span><span>${fmtUsd(curveRaw)}</span></div>
-        <div class="kv"><span>category residual (${esc(row.category)} ${catV >= 0 ? '+' : ''}${catV.toFixed(3)}) &amp; P85 cap ${fmtUsd(vm.launch_cap_usd)}</span><span>${fmtUsd(row.if_launches_usd)}</span></div>
+        ${catV !== 0 ? `<div class="kv"><span>category residual (${esc(row.category)} ${catV >= 0 ? '+' : ''}${catV.toFixed(3)}) &amp; P85 cap ${fmtUsd(vm.launch_cap_usd)}</span><span>${fmtUsd(row.if_launches_usd)}</span></div>` : `<div class="kv"><span>P85 launch cap ${fmtUsd(vm.launch_cap_usd)}</span><span>${fmtUsd(row.if_launches_usd)}</span></div>`}
         <div class="kv"><span>honesty band (LOO conformal P25&ndash;P75 / P10&ndash;P90)</span><span>${fmtUsd(row.p25_launch_usd)} &ndash; ${fmtUsd(row.p75_launch_usd)}</span></div>
         ${row.odds_terms.map((t) => `<div class="kv"><span>odds: ${esc(t.label)} (${esc(t.raw)})</span><span>${t.contrib >= 0 ? '+' : ''}${t.contrib.toFixed(3)}</span></div>`).join('')}
         <div class="kv"><span><b>implied = ${fmtUsd(row.if_launches_usd)} &times; ${(row.odds * 100).toFixed(1)}% odds</b></span><span><b>${fmtUsd(row.implied_value_usd)} (${fmtUsd(row.p25_usd)}&ndash;${fmtUsd(row.p75_usd)})</b></span></div>
@@ -246,8 +285,8 @@
       <div class="dr-sec">
         <div class="dr-hd">Farm Economics (${fmtInt(S.posUsd)} &middot; ${S.horizonWk}w &middot; ${esc(econ.cheapest_chain)})</div>
         <div class="kv"><span>expected drop (${(S.dropShare * 100).toFixed(1)}% pool, 75% active TVL)</span><span>${fmtUsd(econ.expected_drop_usd)}</span></div>
-        <div class="kv"><span>gas (${econ.tx_count} tx @ $${econ.gas_per_tx_usd.toFixed(2)} + $${econ.bridge_setup_usd.toFixed(1)} bridge) + slippage</span><span>-$${econ.total_fees_usd.toFixed(2)}</span></div>
-        <div class="kv"><span>5% APR T-bill deposit carry (${S.horizonWk}w)</span><span>-$${econ.carry_cost_usd.toFixed(2)}</span></div>
+        <div class="kv"><span>gas (${econ.tx_count} tx @ $${econ.gas_per_tx_usd.toFixed(2)} + $${econ.bridge_setup_usd.toFixed(1)} bridge) + slippage</span><span class="neg">-$${econ.total_fees_usd.toFixed(2)}</span></div>
+        <div class="kv"><span>5% APR T-bill deposit carry (${S.horizonWk}w)</span><span class="neg">-$${econ.carry_cost_usd.toFixed(2)}</span></div>
         <div class="kv"><span><b>net after carry / ${econ.hours_total}h worked</b></span><span class="${econ.net_per_hour_usd >= 0 ? 'pos' : 'neg'}"><b>${econ.net_after_carry_usd >= 0 ? '+' : ''}$${econ.net_after_carry_usd.toFixed(0)} (${econ.net_per_hour_usd >= 0 ? '+' : ''}$${econ.net_per_hour_usd.toFixed(1)}/h)</b></span></div>
         <div class="kv"><span>break-even drop share (exit if TVL drops &gt;30%)</span><span>${econ.breakeven_drop_pct}%</span></div>
       </div>
@@ -280,6 +319,10 @@
             </tr>`).join('')}
           </tbody>
         </table>
+      </div>
+      <div class="dr-sec">
+        <div class="dr-hd">Odds Calibration (Isotonic, 10-fold OOF)</div>
+        <div class="svg-box">${calibrationSvg()}</div>
       </div>` : ''}
 
       <div class="dr-sec">
@@ -335,8 +378,7 @@
     return `
       <div class="formula-bar">
         <b>Implied value = launch valuation &times; token odds.</b>
-        Launch curve fitted via Huber IRLS (&alpha;=${vm.alpha.toFixed(3)}, &beta;=${vm.beta.toFixed(3)}) on ${vm.clean_count} clean comps (P85 cap ${fmtUsd(vm.launch_cap_usd)});
-        token odds fitted on ${om.peer_count} dated peers. Every coefficient is fitted on this snapshot; no name is hardcoded.
+        Launch curve fitted via Huber IRLS (&alpha;=${vm.alpha.toFixed(3)}, &beta;=${vm.beta.toFixed(3)}) on ${vm.clean_count} clean comps (P85 cap ${fmtUsd(vm.launch_cap_usd)}); token odds fitted on ${om.peer_count} dated peers with isotonic calibration. Every coefficient is fitted on this snapshot; no name is hardcoded.
       </div>
 
       <section class="kpi-grid">
@@ -366,7 +408,7 @@
             <div class="chip-row"><span><i class="dot" style="background:#94a3b8"></i>Live unpriced</span><b class="mono">${R.live_unpriced_count}</b></div>
             <div class="chip-row"><span><i class="dot" style="background:#dc2626"></i>Aside (bridge/stake/CEX/ver)</span><b class="mono">${R.aside_count}</b></div>
           </div>
-          <div class="subline" style="margin-top:3px">Off-list &ge;$50M: ${esc(R.off_list_names.slice(0, 6).join(', '))} &amp; ${R.off_list_count - 6} more.</div>
+          <div class="subline" style="margin-top:4px">Off-list &ge;$50M: ${esc(R.off_list_names.slice(0, 6).join(', '))} &amp; ${R.off_list_count - 6} more.</div>
         </div>
         <div class="never-card">
           <div class="card-hd">Never Ranked &middot; ${R.aside_count} Set Aside</div>
@@ -416,7 +458,7 @@
         <div class="card">
           <div class="card-hd"><span>Range Honesty &amp; Size Curve</span><span class="mono">200 boot refits</span></div>
           <div class="svg-box">${sizeCurveSvg(selRow)}</div>
-          <table class="mini-tbl" style="margin-top:3px">
+          <table class="mini-tbl" style="margin-top:4px">
             <thead><tr><th>Band</th><th>Target</th><th>LOO</th><th>Walk-Fwd</th></tr></thead>
             <tbody>
               <tr><td>P25&ndash;P75</td><td>50%</td><td>${Math.round(vm.cov_loo_50 * 100)}%</td><td>${Math.round(vm.cov_wf_50 * 100)}%</td></tr>
@@ -453,13 +495,13 @@
         <select class="sel" id="drop-sel">
           ${[0.05, 0.075, 0.10, 0.125].map((v) => `<option value="${v}" ${Math.abs(S.dropShare - v) < 1e-4 ? 'selected' : ''}>${(v * 100).toFixed(1)}%</option>`).join('')}
         </select>
-        <button class="fbtn" id="csv-btn">CSV</button>
+        <button class="fbtn primary" id="csv-btn">CSV</button>
         <button class="fbtn" id="json-btn">JSON</button>
       </section>
 
       <section class="main-split">
         <div class="tbl-wrap">
-          <div class="tbl-meta"><span>Showing ${Math.min(filtered.length, rowLimit)} of ${filtered.length} matching rows (${R.ranked_count} total)</span><span>Click row to inspect &middot; click headers to sort</span></div>
+          <div class="tbl-meta"><span>Showing ${Math.min(filtered.length, rowLimit)} of ${filtered.length} matching rows (${R.ranked_count} total)</span><span>Click row to inspect &middot; Click headers to sort</span></div>
           <table class="board">
             <thead>
               <tr>
@@ -506,7 +548,7 @@
     const row = R.rows.find((r) => r.slug === S.selectedSlug) || R.rows[0];
     return `<section class="detail-split">
       ${renderDrawer(row, false)}
-      <div style="display:flex;flex-direction:column;gap:7px">
+      <div style="display:flex;flex-direction:column;gap:8px">
         <div class="card">
           <div class="card-hd"><span>Size Curve &amp; Clean Comps (${R.value_model.clean_count})</span><span class="mono">marker = ${esc(row.name)}</span></div>
           <div class="svg-box">${sizeCurveSvg(row)}</div>
@@ -516,8 +558,9 @@
           <div class="svg-box">${oddsCurveSvg(row)}</div>
         </div>
         <div class="card">
-          <div class="card-hd"><span>Out-of-Fold Odds Calibration (${R.odds_model.peer_count} Dated Peers)</span><span class="mono">10-fold CV</span></div>
-          <table class="mini-tbl">
+          <div class="card-hd"><span>Odds Calibration (Isotonic, 10-fold OOF)</span><span class="mono">${R.odds_model.peer_count} peers</span></div>
+          <div class="svg-box">${calibrationSvg()}</div>
+          <table class="mini-tbl" style="margin-top:4px">
             <thead><tr><th>Bin</th><th>N</th><th>Pred</th><th>Realized</th><th>Gap</th></tr></thead>
             <tbody>
               ${R.odds_model.calibration.map((b) => `<tr><td>${esc(b.label)}</td><td>${b.n}</td><td>${Math.round(b.pred_mean * 100)}%</td><td>${Math.round(b.realized_rate * 100)}%</td><td>${b.gap_pp >= 0 ? '+' : ''}${b.gap_pp}pp</td></tr>`).join('')}
@@ -561,7 +604,7 @@
       <table class="board">
         <thead><tr><th>Protocol</th><th>Category</th><th class="num">TVL</th><th>Disposition</th><th class="num">Rank</th><th>Reason</th></tr></thead>
         <tbody>
-          ${items.slice(0, 100).map((x) => `<tr>
+          ${items.slice(0, 120).map((x) => `<tr>
             <td><b>${esc(x.name)}</b> <span class="subline">${esc(x.slug)}</span></td>
             <td>${esc(x.category)}</td><td class="num">${fmtUsd(x.tvl_usd)}</td>
             <td class="mono">${esc(x.disposition)}</td><td class="num">${x.rank ?? '-'}</td><td>${esc(x.reason)}</td>
